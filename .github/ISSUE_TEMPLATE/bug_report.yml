@@ -1,0 +1,79 @@
+name: Fingerprint fix problem
+description: Report a reproducible problem with the recovery file or driver patch.
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not attach passwords, tokens, `/var/lib/fprint` contents, or unredacted personal identifiers.
+
+  - type: input
+    id: laptop
+    attributes:
+      label: Laptop model
+      placeholder: HP ProBook 440 G8
+    validations:
+      required: true
+
+  - type: input
+    id: ubuntu
+    attributes:
+      label: Ubuntu version and architecture
+      placeholder: Ubuntu 26.04 x86_64
+    validations:
+      required: true
+
+  - type: input
+    id: usb
+    attributes:
+      label: Fingerprint USB ID
+      description: Output of `lsusb | grep -i 04f3`.
+      placeholder: 04f3:0c5e
+    validations:
+      required: true
+
+  - type: input
+    id: firmware
+    attributes:
+      label: Sensor firmware version
+      placeholder: 3014
+
+  - type: dropdown
+    id: phase
+    attributes:
+      label: Failure phase
+      options:
+        - Integrity check
+        - Package installation
+        - Driver build
+        - Driver installation
+        - Template erase
+        - Enrollment
+        - Verification
+        - Login or unlock
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened?
+      description: Include the expected result, actual result, and exact reproduction steps.
+    validations:
+      required: true
+
+  - type: textarea
+    id: log
+    attributes:
+      label: Redacted log excerpt
+      render: text
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy confirmation
+      options:
+        - label: I removed passwords, tokens, usernames, print IDs, and other personal information.
+          required: true

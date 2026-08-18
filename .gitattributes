@@ -1,0 +1,3 @@
+*.run binary
+*.patch text eol=lf whitespace=-trailing-space,-blank-at-eof
+*.md text eol=lf

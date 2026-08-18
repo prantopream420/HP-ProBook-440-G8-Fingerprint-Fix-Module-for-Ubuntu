@@ -1,0 +1,11 @@
+This repository contains modifications to libfprint 1.95.1+tod1.
+
+libfprint is Copyright © its respective contributors and is distributed under
+the GNU Lesser General Public License, version 2.1 or later.
+
+The self-contained recovery file embeds the corresponding patched libfprint
+source so recipients can inspect, extract, modify, and rebuild it. The
+repository also provides the driver patch and extraction/reproduction scripts.
+
+No fingerprint templates, fingerprint images, passwords, authentication
+tokens, or private user logs are distributed in this repository.

@@ -1,0 +1,6 @@
+*.log
+*.variant
+build/
+dist/
+extracted-source/
+*.pre-0c5e-repair-*

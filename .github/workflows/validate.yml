@@ -1,0 +1,37 @@
+name: Validate recovery bundle
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Verify published checksum
+        run: sha256sum -c SHA256SUMS
+
+      - name: Check shell syntax
+        run: |
+          bash -n installer/ELAN-0C5E-Ubuntu-Repair.header.sh
+          bash -n scripts/build-recovery-file.sh
+          bash -n scripts/extract-embedded-source.sh
+
+      - name: Verify embedded source archive
+        run: ./ELAN-0C5E-Ubuntu-Repair.run --check
+
+      - name: Extract and inspect embedded patch source
+        run: |
+          ./scripts/extract-embedded-source.sh \
+            ELAN-0C5E-Ubuntu-Repair.run \
+            /tmp/elan-0c5e-source
+          grep -q '0x0c5e' \
+            /tmp/elan-0c5e-source/libfprint/drivers/elanmoc/elanmoc.c
+          grep -q 'elanmoc_legacy_identify_cmd' \
+            /tmp/elan-0c5e-source/libfprint/drivers/elanmoc/elanmoc.c

@@ -1,0 +1,580 @@
+diff --git a/libfprint/drivers/elanmoc/elanmoc.c b/libfprint/drivers/elanmoc/elanmoc.c
+index 1b441bd..9b5e514 100644
+--- a/libfprint/drivers/elanmoc/elanmoc.c
++++ b/libfprint/drivers/elanmoc/elanmoc.c
+@@ -25,6 +25,7 @@
+ G_DEFINE_TYPE (FpiDeviceElanmoc, fpi_device_elanmoc, FP_TYPE_DEVICE)
+ 
+ static const FpIdEntry id_table[] = {
++  { .vid = 0x04f3,  .pid = 0x0c5e,  },
+   { .vid = 0x04f3,  .pid = 0x0c7d,  },
+   { .vid = 0x04f3,  .pid = 0x0c7e,  },
+   { .vid = 0x04f3,  .pid = 0x0c82,  },
+@@ -443,6 +444,17 @@ elan_enroll_run_state (FpiSsm *ssm, FpDevice *dev)
+       break;
+ 
+     case MOC_ENROLL_REENROLL_CHECK:
++      /*
++       * ELAN 04f3:0c5e firmware 0x3014 does not reply to the
++       * re-enrollment-check command (0x40 ff 22).
++       * Skip this optional step and proceed to normal enrollment.
++       */
++      if (g_usb_device_get_pid (fpi_device_get_usb_device (dev)) == 0x0c5e)
++        {
++          fp_info ("elanmoc 04f3:0c5e: skipping unsupported re-enroll check");
++          fpi_ssm_next_state (ssm);
++          break;
++        }
+       data = fpi_ssm_get_data (ssm);
+       cmd_buf = elanmoc_compose_cmd (&elanmoc_check_reenroll_cmd);
+       memcpy (cmd_buf + 3, data, ELAN_USERDATE_SIZE);
+@@ -540,6 +552,119 @@ create_print_from_response (FpiDeviceElanmoc *self,
+   return print;
+ }
+ 
++static FpPrint *
++create_print_from_0c5e_response (FpiDeviceElanmoc *self,
++                                 uint8_t          *buffer_in,
++                                 gsize             length_in,
++                                 GError          **error)
++{
++  FpPrint *print;
++  GVariant *uid;
++  GVariant *data;
++  guint8 userid_len;
++  const guint8 *userid;
++  g_autofree gchar *userid_safe = NULL;
++
++  /*
++   * ELAN 04f3:0c5e legacy finger-info packet:
++   *
++   *   40 00 xx xx xx xx LL <user-id...>
++   *
++   * byte 6 contains the user-ID length and the ID begins at byte 7.
++   */
++  if (length_in < 7)
++    {
++      GString *dump = g_string_new ("");
++
++      for (gsize i = 0; i < length_in; i++)
++        g_string_append_printf (dump, "%02x ", buffer_in[i]);
++
++      fp_info ("0c5e: SHORT finger-info response (%zu bytes): %s",
++               length_in,
++               dump->str);
++
++      g_string_free (dump, TRUE);
++
++      g_set_error (error,
++                   FP_DEVICE_ERROR,
++                   FP_DEVICE_ERROR_PROTO,
++                   "0c5e finger-info packet too short");
++      return NULL;
++    }
++
++  if (buffer_in[0] != 0x40)
++    {
++      g_set_error (error,
++                   FP_DEVICE_ERROR,
++                   FP_DEVICE_ERROR_PROTO,
++                   "Invalid 0c5e finger-info response");
++      return NULL;
++    }
++
++  userid_len = buffer_in[6];
++
++  /*
++   * Empty storage slots are returned as ff-filled packets.
++   */
++  if (userid_len == 0xff || userid_len == 0)
++    return NULL;
++
++  if ((gsize) userid_len > length_in - 7)
++    {
++      g_set_error (error,
++                   FP_DEVICE_ERROR,
++                   FP_DEVICE_ERROR_PROTO,
++                   "0c5e user-ID length exceeds packet size");
++      return NULL;
++    }
++
++  userid = &buffer_in[7];
++
++  /*
++   * Prints created outside libfprint contain binary identifiers.
++   * Do not expose those as Linux login identities.
++   */
++  if (userid_len < 2 ||
++      userid[0] != 'F' ||
++      userid[1] != 'P')
++    {
++      fp_info ("0c5e: ignoring non-libfprint fingerprint");
++      return NULL;
++    }
++
++  userid_safe = g_strndup ((const gchar *) userid, userid_len);
++
++  fp_info ("0c5e: found libfprint fingerprint: %s", userid_safe);
++
++  print = fp_print_new (FP_DEVICE (self));
++
++  uid = g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
++                                   userid,
++                                   userid_len,
++                                   1);
++
++  /*
++   * Match the representation produced by the existing elanmoc
++   * enrollment path.
++   */
++  data = g_variant_new ("(yy@ay)",
++                        0,
++                        0,
++                        uid);
++
++  fpi_print_set_type (print, FPI_PRINT_RAW);
++  fpi_print_set_device_stored (print, TRUE);
++
++  g_object_set (print,
++                "fpi-data", data,
++                "description", userid_safe,
++                NULL);
++
++  fpi_print_fill_from_user_id (print, userid_safe);
++
++  return print;
++}
++
+ static void
+ elanmoc_get_userid_cb (FpiDeviceElanmoc *self,
+                        uint8_t          *buffer_in,
+@@ -554,6 +679,61 @@ elanmoc_get_userid_cb (FpiDeviceElanmoc *self,
+       return;
+     }
+ 
++  if (g_usb_device_get_pid (
++        fpi_device_get_usb_device (FP_DEVICE (self))) == 0x0c5e)
++    {
++      /* 40 ff means the sensor is still latched in its previous mode. */
++      if (length_in == 2 &&
++          buffer_in[0] == 0x40 &&
++          buffer_in[1] == 0xff)
++        {
++          fpi_ssm_mark_failed (
++            self->task_ssm,
++            fpi_device_error_new_msg (
++              FP_DEVICE_ERROR_PROTO,
++              "ELAN 04f3:0c5e did not recover after USB reset"));
++          return;
++        }
++
++      print = create_print_from_0c5e_response (self,
++                                               buffer_in,
++                                               length_in,
++                                               &error);
++
++      self->list_index++;
++
++      if (error)
++        {
++          fpi_ssm_mark_failed (self->task_ssm, error);
++          return;
++        }
++
++      /*
++       * NULL means either an empty slot or a fingerprint that
++       * was not created by libfprint. Skip it safely.
++       */
++      if (print)
++        g_ptr_array_add (self->list_result,
++                         g_object_ref_sink (print));
++
++      if (self->list_index <= ELAN_MAX_ENROLL_NUM)
++        {
++          fpi_ssm_jump_to_state (self->task_ssm,
++                                 MOC_LIST_GET_FINGER);
++        }
++      else
++        {
++          fpi_device_list_complete (
++            FP_DEVICE (self),
++            g_steal_pointer (&self->list_result),
++            NULL);
++
++          fpi_ssm_next_state (self->task_ssm);
++        }
++
++      return;
++    }
++
+   if (buffer_in[0] != 0x43)
+     {
+       fpi_ssm_mark_failed (self->task_ssm,
+@@ -589,6 +769,50 @@ elanmoc_get_userid_cb (FpiDeviceElanmoc *self,
+     }
+ }
+ 
++static void
++elanmoc_get_finger_info (FpDevice *device,
++                         guint8 slot,
++                         SynCmdMsgCallback callback)
++{
++  guint8 *cmd_buf;
++  guint16 pid;
++
++  pid = g_usb_device_get_pid (fpi_device_get_usb_device (device));
++
++  if (pid == 0x0c5e)
++    {
++      cmd_buf = elanmoc_compose_cmd (&elanmoc_legacy_finger_info_cmd);
++
++      /*
++       * Legacy command format:
++       * 40 ff 12 <slot>
++       */
++      cmd_buf[3] = slot;
++
++      fp_info ("elanmoc 04f3:0c5e: requesting legacy finger info for slot %u",
++               slot);
++
++      elanmoc_get_cmd (device,
++                       cmd_buf,
++                       elanmoc_legacy_finger_info_cmd.cmd_len,
++                       elanmoc_legacy_finger_info_cmd.resp_len,
++                       0,
++                       callback);
++    }
++  else
++    {
++      cmd_buf = elanmoc_compose_cmd (&elanmoc_get_userid_cmd);
++      cmd_buf[2] = slot;
++
++      elanmoc_get_cmd (device,
++                       cmd_buf,
++                       elanmoc_get_userid_cmd.cmd_len,
++                       elanmoc_get_userid_cmd.resp_len,
++                       0,
++                       callback);
++    }
++}
++
+ static void
+ elan_list_run_state (FpiSsm *ssm, FpDevice *dev)
+ {
+@@ -601,12 +825,13 @@ elan_list_run_state (FpiSsm *ssm, FpDevice *dev)
+       cmd_buf = elanmoc_compose_cmd (&enrolled_number_cmd);
+       elanmoc_get_cmd (dev, cmd_buf, enrolled_number_cmd.cmd_len, enrolled_number_cmd.resp_len, 0, elanmoc_get_enrolled_cb);
+       self->list_index = 0;
++      self->cmd_retry_cnt = 3;
+       break;
+ 
+     case MOC_LIST_GET_FINGER:
+-      cmd_buf = elanmoc_compose_cmd (&elanmoc_get_userid_cmd);
+-      cmd_buf[2] = self->list_index;
+-      elanmoc_get_cmd (dev, cmd_buf, elanmoc_get_userid_cmd.cmd_len, elanmoc_get_userid_cmd.resp_len, 0, elanmoc_get_userid_cb);
++      elanmoc_get_finger_info (dev,
++                               self->list_index,
++                               elanmoc_get_userid_cb);
+       break;
+     }
+ }
+@@ -648,7 +873,9 @@ elanmoc_match_report_cb (FpiDeviceElanmoc *self,
+       return;
+     }
+ 
+-  if (buffer_in[0] != 0x43)
++  if (buffer_in[0] !=
++      (g_usb_device_get_pid (
++         fpi_device_get_usb_device (device)) == 0x0c5e ? 0x40 : 0x43))
+     {
+       fpi_ssm_mark_failed (self->task_ssm,
+                            fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+@@ -656,10 +883,54 @@ elanmoc_match_report_cb (FpiDeviceElanmoc *self,
+       return;
+     }
+ 
+-  print = create_print_from_response (self, buffer_in, length_in, &error);
++  if (g_usb_device_get_pid (
++        fpi_device_get_usb_device (FP_DEVICE (self))) == 0x0c5e)
++    print = create_print_from_0c5e_response (self,
++                                             buffer_in,
++                                             length_in,
++                                             &error);
++  else
++    print = create_print_from_response (self,
++                                        buffer_in,
++                                        length_in,
++                                        &error);
+ 
+   if (!print)
+     {
++      /*
++       * A 0c5e sensor may contain fingerprints enrolled by Windows
++       * or another implementation. The sensor can legitimately match
++       * one of those slots, but it must never authenticate a Linux
++       * libfprint identity.
++       */
++      if (!error &&
++          g_usb_device_get_pid (
++            fpi_device_get_usb_device (FP_DEVICE (self))) == 0x0c5e)
++        {
++          fp_info ("0c5e: matched fingerprint is not managed by libfprint");
++
++          if (fpi_device_get_current_action (device) ==
++              FPI_DEVICE_ACTION_IDENTIFY)
++            {
++              fpi_device_identify_report (device,
++                                          NULL,
++                                          NULL,
++                                          NULL);
++              fpi_device_identify_complete (device, NULL);
++            }
++          else
++            {
++              fpi_device_verify_report (device,
++                                        FPI_MATCH_FAIL,
++                                        NULL,
++                                        NULL);
++              fpi_device_verify_complete (device, NULL);
++            }
++
++          fpi_ssm_next_state (self->task_ssm);
++          return;
++        }
++
+       fpi_ssm_mark_failed (self->task_ssm, error);
+       return;
+     }
+@@ -691,6 +962,12 @@ elanmoc_match_report_cb (FpiDeviceElanmoc *self,
+         fpi_device_verify_report (device, FPI_MATCH_FAIL, print, NULL);
+       fpi_device_verify_complete (device, NULL);
+     }
++
++  /*
++   * The matched-slot finger-info request is asynchronous.
++   * Finish IDENTIFY_NUM_STATES only after reporting the final result.
++   */
++  fpi_ssm_next_state (self->task_ssm);
+ }
+ 
+ static void
+@@ -698,7 +975,6 @@ identify_status_report (FpiDeviceElanmoc *self, int verify_status_id,
+                         int data, GError *error)
+ {
+   FpDevice *device = FP_DEVICE (self);
+-  guint8 *cmd_buf = NULL;
+ 
+   if (error)
+     {
+@@ -759,10 +1035,12 @@ identify_status_report (FpiDeviceElanmoc *self, int verify_status_id,
+ 
+     case RSP_VERIFY_OK:
+       {
+-        fp_dbg ("Verify was successful! for user: %d mesg_code: %d ", data, verify_status_id);
+-        cmd_buf = elanmoc_compose_cmd (&elanmoc_get_userid_cmd);
+-        cmd_buf[2] = data;
+-        elanmoc_get_cmd (device, cmd_buf, elanmoc_get_userid_cmd.cmd_len, elanmoc_get_userid_cmd.resp_len, 0, elanmoc_match_report_cb);
++        fp_dbg ("Verify was successful! for user: %d mesg_code: %d ",
++                data, verify_status_id);
++
++        elanmoc_get_finger_info (device,
++                                 data,
++                                 elanmoc_match_report_cb);
+         break;
+       }
+     }
+@@ -787,14 +1065,33 @@ elanmoc_identify_cb (FpiDeviceElanmoc *self,
+     }
+ 
+   if (buffer_in[1] == ELAN_MSG_VERIFY_ERR)
+-    identify_status_report (self, RSP_VERIFY_FAIL,
+-                            buffer_in[1], error);
+-  else if (buffer_in[1] <= ELAN_MAX_ENROLL_NUM)
+-    identify_status_report (self, RSP_VERIFY_OK, buffer_in[1], error);
+-  else
+-    identify_status_report (self, RSP_VERIFY_FAIL, buffer_in[1], error);
+-  fpi_ssm_next_state (self->task_ssm);
++    {
++      identify_status_report (self, RSP_VERIFY_FAIL,
++                              buffer_in[1], error);
+ 
++      fpi_ssm_next_state (self->task_ssm);
++      return;
++    }
++
++  if (buffer_in[1] <= ELAN_MAX_ENROLL_NUM)
++    {
++      /*
++       * Successful sensor-side match.
++       *
++       * identify_status_report() starts an asynchronous finger-info
++       * request. Do NOT complete IDENTIFY_NUM_STATES yet; the
++       * elanmoc_match_report_cb() callback will finish the SSM after
++       * the matched slot's identity has been processed.
++       */
++      identify_status_report (self, RSP_VERIFY_OK,
++                              buffer_in[1], error);
++      return;
++    }
++
++  identify_status_report (self, RSP_VERIFY_FAIL,
++                          buffer_in[1], error);
++
++  fpi_ssm_next_state (self->task_ssm);
+ }
+ 
+ static void
+@@ -814,8 +1111,39 @@ elan_identify_run_state (FpiSsm *ssm, FpDevice *dev)
+ 
+     case IDENTIFY_WAIT_FINGER:
+       fp_info ("elanmoc %s VERIFY_WAIT_FINGER", __func__);
+-      cmd_buf = elanmoc_compose_cmd (&elanmoc_verify_cmd);
+-      elanmoc_get_cmd (dev, cmd_buf, elanmoc_verify_cmd.cmd_len, elanmoc_verify_cmd.resp_len, 1, elanmoc_identify_cb);
++
++      if (g_usb_device_get_pid (
++            fpi_device_get_usb_device (dev)) == 0x0c5e)
++        {
++          /*
++           * ELAN 04f3:0c5e uses the older ARM-M4 identify
++           * command: 40 ff 03.
++           */
++          fp_info ("elanmoc 04f3:0c5e: using legacy identify command");
++
++          cmd_buf = elanmoc_compose_cmd (
++            &elanmoc_legacy_identify_cmd);
++
++          elanmoc_get_cmd (
++            dev,
++            cmd_buf,
++            elanmoc_legacy_identify_cmd.cmd_len,
++            elanmoc_legacy_identify_cmd.resp_len,
++            1,
++            elanmoc_identify_cb);
++        }
++      else
++        {
++          cmd_buf = elanmoc_compose_cmd (&elanmoc_verify_cmd);
++
++          elanmoc_get_cmd (
++            dev,
++            cmd_buf,
++            elanmoc_verify_cmd.cmd_len,
++            elanmoc_verify_cmd.resp_len,
++            1,
++            elanmoc_identify_cb);
++        }
+       break;
+     }
+ }
+@@ -872,7 +1200,7 @@ elanmoc_delete_cb (FpiDeviceElanmoc *self,
+       fpi_ssm_mark_failed (self->task_ssm, error);
+       return;
+     }
+-  if (buffer_in[0] != 0x40 && buffer_in[1] != 0x00)
++  if (length_in < 2 || buffer_in[0] != 0x40 || buffer_in[1] != 0x00)
+     {
+       fpi_ssm_mark_failed (self->task_ssm,
+                            fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+@@ -896,7 +1224,9 @@ elan_delete_run_state (FpiSsm *ssm, FpDevice *dev)
+     case DELETE_SEND_CMD:
+       cmd_buf = elanmoc_compose_cmd (&elanmoc_delete_cmd);
+       memcpy (cmd_buf + 3, data, ELAN_USERDATE_SIZE);
+-      elanmoc_get_cmd (dev, cmd_buf, elanmoc_delete_cmd.cmd_len, elanmoc_delete_cmd.resp_len, 0, elanmoc_delete_cb);
++      elanmoc_get_cmd (dev, cmd_buf, elanmoc_delete_cmd.cmd_len,
++                       elanmoc_delete_cmd.resp_len, 0,
++                       elanmoc_delete_cb);
+       break;
+     }
+ }
+@@ -1075,15 +1405,13 @@ dev_init_handler (FpiSsm *ssm, FpDevice *dev)
+ }
+ 
+ static void
+-elanmoc_open (FpDevice *device)
++elanmoc_open_after_reset (FpDevice *device,
++                          gpointer  user_data)
+ {
+   FpiDeviceElanmoc *self = FPI_DEVICE_ELANMOC (device);
+   GError *error = NULL;
+   gint productid = 0;
+ 
+-  if (!g_usb_device_reset (fpi_device_get_usb_device (device), &error))
+-    goto error;
+-
+   if (!g_usb_device_claim_interface (fpi_device_get_usb_device (device), 0, 0, &error))
+     goto error;
+ 
+@@ -1117,6 +1445,32 @@ error:
+   fpi_device_open_complete (FP_DEVICE (self), error);
+ }
+ 
++static void
++elanmoc_open (FpDevice *device)
++{
++  GError *error = NULL;
++  guint16 pid;
++
++  if (!g_usb_device_reset (fpi_device_get_usb_device (device), &error))
++    {
++      fpi_device_open_complete (device, error);
++      return;
++    }
++
++  pid = g_usb_device_get_pid (fpi_device_get_usb_device (device));
++
++  if (pid == 0x0c5e)
++    {
++      fp_info ("elanmoc 04f3:0c5e: waiting for firmware after USB reset");
++      fpi_device_add_timeout (device, 1500,
++                              elanmoc_open_after_reset,
++                              NULL, NULL);
++      return;
++    }
++
++  elanmoc_open_after_reset (device, NULL);
++}
++
+ static void
+ task_ssm_exit_done (FpiSsm *ssm, FpDevice *dev, GError *error)
+ {
+diff --git a/libfprint/drivers/elanmoc/elanmoc.h b/libfprint/drivers/elanmoc/elanmoc.h
+index a948d40..1b4fca0 100644
+--- a/libfprint/drivers/elanmoc/elanmoc.h
++++ b/libfprint/drivers/elanmoc/elanmoc.h
+@@ -91,6 +91,19 @@ static const struct elanmoc_cmd elanmoc_verify_cmd = {
+   .resp_len = 2,
+ };
+ 
++/*
++ * Legacy ARM-M4 identify command.
++ * Used by ELAN 04f3:0c5e.
++ *
++ * Response byte 1 contains either the matched slot or
++ * a fingerprint status/error code.
++ */
++static const struct elanmoc_cmd elanmoc_legacy_identify_cmd = {
++  .cmd_header = {0x40, 0xff, 0x03},
++  .cmd_len = 3,
++  .resp_len = 2,
++};
++
+ static const struct elanmoc_cmd elanmoc_above_cmd = {
+   .cmd_header = {0x40, 0xff, 0x02},
+   .cmd_len = 3,
+@@ -127,6 +140,16 @@ static const struct elanmoc_cmd elanmoc_get_userid_cmd = {
+   .resp_len = 97,
+ };
+ 
++/*
++ * Legacy ARM-M4 finger-info command.
++ * Used by ELAN 04f3:0c5e / firmware 0x3014.
++ */
++static const struct elanmoc_cmd elanmoc_legacy_finger_info_cmd = {
++  .cmd_header = {0x40, 0xff, 0x12},
++  .cmd_len = 4,
++  .resp_len = 64,
++};
++
+ static const struct elanmoc_cmd elanmoc_set_mod_cmd = {
+   .cmd_header = {0x40, 0xff, 0x14},
+   .cmd_len = 4,
