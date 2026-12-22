@@ -7,6 +7,7 @@ The fix was developed and tested on:
 
 - HP ProBook 440 G8
 - ELAN `04f3:0c5e`, firmware 3014
+- ELAN `04f3:0c5e`, firmware 0302 (HP ProBook 450 G8; see docs/TECHNICAL-NOTES.md)
 - Ubuntu 26.04, x86_64
 - `libfprint` 1.95.1+tod1
 - `fprintd` 1.94.5

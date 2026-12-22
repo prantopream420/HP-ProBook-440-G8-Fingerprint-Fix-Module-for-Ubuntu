@@ -143,12 +143,23 @@ echo
 echo "[3/6] Installing the patched library..."
 sudo systemctl stop fprintd 2>/dev/null || true
 sudo install -d -m 0755 "/usr/local/lib/$MULTIARCH"
+# Keep backups outside the library directory: ldconfig treats a
+# "libfprint-2.so.2.0.0.<suffix>" file there as a newer version and would
+# point libfprint-2.so.2 at the backup instead of the new library.
+BACKUP_DIR="/var/backups/elan-0c5e-repair"
+sudo install -d -m 0755 "$BACKUP_DIR"
+for stray in "/usr/local/lib/$MULTIARCH"/libfprint-2.so.2.0.0.pre-0c5e-repair-*; do
+  if [[ -e "$stray" ]]; then
+    sudo mv "$stray" "$BACKUP_DIR/"
+  fi
+done
 if [[ -f "/usr/local/lib/$MULTIARCH/libfprint-2.so.2.0.0" ]]; then
   sudo cp -a "/usr/local/lib/$MULTIARCH/libfprint-2.so.2.0.0" \
-    "/usr/local/lib/$MULTIARCH/libfprint-2.so.2.0.0.pre-0c5e-repair-$(date +%Y%m%d-%H%M%S)"
+    "$BACKUP_DIR/libfprint-2.so.2.0.0.pre-0c5e-repair-$(date +%Y%m%d-%H%M%S)"
 fi
 sudo install -m 0755 "$BUILT_LIBRARY" \
   "/usr/local/lib/$MULTIARCH/libfprint-2.so.2.0.0"
+sudo ln -sfn libfprint-2.so.2.0.0 "/usr/local/lib/$MULTIARCH/libfprint-2.so.2"
 sudo ldconfig
 sudo systemctl start fprintd
 

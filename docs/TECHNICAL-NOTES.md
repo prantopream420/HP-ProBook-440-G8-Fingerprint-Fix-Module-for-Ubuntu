@@ -7,7 +7,7 @@
 | USB vendor/product | `04f3:0c5e` |
 | Driver | `elanmoc` |
 | Sensor family | ELAN ARM-M4 MOC |
-| Tested firmware | 3014 |
+| Tested firmware | 3014; 0302 (see "Firmware 0302" below) |
 | Bulk OUT endpoint | `0x01` |
 | Ordinary command IN endpoint | `0x83` |
 | Cancellable MOC IN endpoint | `0x84` |
@@ -55,6 +55,30 @@ the identify state machine before that callback returned caused crashes and
 lost match results. The patched callback completes the operation only after the
 slot record is parsed and compared with the requested `FpPrint`.
 
+## Firmware 0302
+
+Some `04f3:0c5e` units (seen on an HP ProBook 450 G8) report firmware `03 02`
+from `40 19`. Enrollment works as on 3014, but identify behaves differently:
+
+| Behavior | Firmware 0302 |
+|---|---|
+| Identify after `40 ff 14 03` | always `40 fd` (no match), even for a finger enrolled seconds earlier |
+| Identify after `40 ff 14 00` | `40 <slot>` for a match, `40 fd` otherwise |
+| Mode-00 state | survives USB resets and later mode-03 commands until template storage is cleared (`40 ff 98`) |
+| `40 ff 12 <slot>` | 71-byte reply `40 00 00 00 00 00 <len> <user-id>` right after a match; `40 ff` otherwise |
+| Delete `40 ff 13` | needs the commit identity layout (user data at byte 5); with byte 3 the reply is `40 ff` |
+
+The driver therefore sends mode `00` before identify only when the firmware
+reports `0x0302`; firmware 3014 keeps mode `03`. The matched-identity read uses
+71 bytes and delete uses the commit layout for `04f3:0c5e`. Because the mode-00
+state persists, a test only proves the fix if the USB log shows `40 ff 14 00`
+being sent.
+
+Validated on firmware 0302 under fprintd: 20/20 `verify-match` (two fingers),
+a wrong finger rejected, enroll and per-finger delete (sensor count 3 → 2), and
+GNOME lock-screen unlock. Listing sensor records still fails unless a match just
+happened (fprintd only logs "Failed to query prints").
+
 ## Build configuration used by the recovery file
 
 ```bash
@@ -86,6 +110,10 @@ The patched core library is installed at:
 
 `ldconfig` gives `/usr/local` precedence while leaving Ubuntu's packaged copy
 under `/usr/lib/<multiarch>/` untouched. This makes rollback straightforward.
+
+A previous `/usr/local` library is backed up to `/var/backups/elan-0c5e-repair/`,
+not next to the library: `ldconfig` would treat a `libfprint-2.so.2.0.0.<suffix>`
+file in the library directory as a newer version and link `libfprint-2.so.2` to it.
 
 ## Validation completed
 
